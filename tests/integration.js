@@ -1,0 +1,273 @@
+// The real service against a private PipeWire. Run through tests/run.sh, never
+// directly: it refuses to start without the private server.
+const { execFileSync, spawn } = require("node:child_process")
+const assert = require("node:assert/strict")
+const fs = require("node:fs")
+const path = require("node:path")
+
+const root = process.env.PRIVATE_AUDIO_ROOT
+if (!root || !process.env.XDG_RUNTIME_DIR.startsWith(root) || !process.env.PULSE_SERVER.includes(root)) {
+  console.error("ABORT: not inside tests/private-audio.sh")
+  process.exit(99)
+}
+const plugin = path.join(__dirname, "..")
+const stateFile = path.join(process.env.XDG_STATE_HOME, "omarchy/audio-priority.json")
+const config = path.join(root, "shell")
+const sleep = ms => new Promise(r => setTimeout(r, ms))
+const sh = (cmd, ...args) => execFileSync(cmd, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim()
+
+// ---- The machine ----
+const add = (name, { source = false, description = name, props = "device.api=alsa" } = {}) =>
+  sh("pw-cli", "create-node", "adapter", `{ factory.name=support.null-audio-sink node.name="${name}" node.description="${description}" media.class=${source ? "Audio/Source" : "Audio/Sink"} object.linger=true audio.position=[FL FR] ${props} }`)
+const remove = name => sh("pw-cli", "destroy", name)
+const SPEAKERS = "alsa_output.usb-Desk_Speakers-00", HEADSET = "alsa_output.usb-Headset-00", BT = "bluez_output.00_00_5E_00_53_01.1", MONITOR = "alsa_output.pci-hdmi"
+const DESKMIC = "alsa_input.usb-Desk_Mic-00", HEADMIC = "bluez_input.00:00:5E:00:53:01"
+const card = playing => fs.writeFileSync(path.join(root, "ports.json"), JSON.stringify({ [SPEAKERS]: {
+  properties: { "device.bus": "pci" }, active_port: playing,
+  ports: [ { name: "speaker", description: "Speakers", type: "Speaker", availability: "availability unknown" },
+           { name: "headphones", description: "Headphones", type: "Headphones", availability: playing === "headphones" ? "available" : "not available" } ] } }))
+
+// ---- The shell ----
+let shell, log = ""
+async function start() {
+  shell = spawn("quickshell", ["-p", config, "--no-color"], { env: { ...process.env, PLUGIN_DIR: plugin, PATH: path.join(root, "bin") + ":" + process.env.PATH } })
+  shell.stdout.on("data", d => log += d)
+  shell.stderr.on("data", d => log += d)
+  await until(() => state().available !== undefined, "the shell starts", 10_000)
+}
+async function stop() {
+  const done = new Promise(r => shell.once("exit", r))
+  shell.kill()
+  await done
+}
+const ipc = (...args) => sh("quickshell", "ipc", "-p", config, "call", "test", ...args)
+const state = () => { try { return JSON.parse(ipc("state")) } catch { return {} } }
+const call = (direction, method, ...args) => ipc("call", direction, method, JSON.stringify({ args }))
+const ids = direction => state()[direction].rows.map(r => r.id)
+
+async function until(check, what, timeout = 4000) {
+  const end = Date.now() + timeout
+  for (;;) {
+    let ok = false
+    try { ok = check() } catch {}
+    if (ok) return
+    if (Date.now() > end) throw new Error(`timed out: ${what}\n${JSON.stringify(state(), null, 1)}\n${log.slice(-3000)}`)
+    await sleep(25)
+  }
+}
+const sink = () => sh("pactl", "get-default-sink")
+const source = () => sh("pactl", "get-default-source")
+const sinkIs = (name, what) => until(() => sink() === name && state().output.inUse === name, `${what}: output is ${name}`)
+const stays = async (read, name, what) => { await sleep(500); assert.equal(read(), name, what) }
+
+const steps = []
+const step = (name, run) => steps.push([name, run])
+
+step("first run keeps the device in use and creates a private file", async () => {
+  add(SPEAKERS); add(MONITOR); add(DESKMIC, { source: true })
+  sh("pactl", "set-default-sink", MONITOR)
+  await start()
+  await until(() => ids("output").length === 2, "both outputs listed")
+  assert.deepEqual(ids("output"), [MONITOR, SPEAKERS])
+  await sinkIs(MONITOR, "first run")
+  await until(() => fs.readFileSync(stateFile, "utf8").includes(SPEAKERS), "state saved")
+  assert.equal(fs.statSync(stateFile).mode & 0o777, 0o600)
+})
+step("ranking switches at once", async () => {
+  call("output", "move", SPEAKERS, 0)
+  await sinkIs(SPEAKERS, "moved to the top")
+})
+step("a new device joins last without taking over", async () => {
+  add(HEADSET)
+  await until(() => ids("output").includes(HEADSET), "headset listed")
+  assert.equal(ids("output").at(-1), HEADSET)
+  await stays(sink, SPEAKERS, "unknown device")
+})
+step("plug in and unplug follow the ranking, ten times", async () => {
+  call("output", "move", HEADSET, 0)
+  await sinkIs(HEADSET, "ranked first")
+  // From outside, so including the 10 ms or so of each command run here.
+  const times = []
+  const timed = async (change, name) => {
+    await sleep(300)
+    const start = performance.now()
+    change()
+    while (sink() !== name) if (performance.now() - start > 3000) throw new Error(`${name} was not switched to`)
+    times.push(Math.round(performance.now() - start))
+    await sinkIs(name, "and the service knows")
+  }
+  for (let i = 0; i < 10; i++) {
+    await timed(() => remove(HEADSET), SPEAKERS)
+    await timed(() => add(HEADSET), HEADSET)
+  }
+  const median = list => list.sort((a, b) => a - b)[list.length >> 1]
+  console.log(`    unplugged to switched: median ${median(times.filter((_, i) => i % 2 === 0))} ms, plugged in to switched: median ${median(times.filter((_, i) => i % 2))} ms, worst ${Math.max(...times)} ms`)
+  assert.ok(Math.max(...times) < 1000)
+})
+step("a choice made elsewhere stays, until a reason to end it", async () => {
+  remove(HEADSET); await sinkIs(SPEAKERS, "unplugged")
+  sh("pactl", "set-default-sink", MONITOR)
+  await until(() => state().output.overridden, "seen as a manual choice")
+  await stays(sink, MONITOR, "manual choice")
+  add("unrelated"); await until(() => ids("output").includes("unrelated"), "listed")
+  await stays(sink, MONITOR, "manual choice, something else connected")
+  // Gone for longer than the five seconds a flap may take.
+  await sleep(4000)
+  add(HEADSET); await sinkIs(HEADSET, "a higher-ranked device is newly connected")
+  assert.equal(state().output.overridden, false)
+})
+step("Omarchy's own command is respected", async () => {
+  const id = sh("bash", "-c", `LC_ALL=C pactl -f json list sinks | jq -r '.[] | select(.name=="${SPEAKERS}").index'`)
+  sh("omarchy-audio-output-set-default", id, SPEAKERS)
+  await until(() => state().output.overridden, "seen as a manual choice")
+  await stays(sink, SPEAKERS, "omarchy-audio-output-set-default")
+  call("output", "automatic")
+  await sinkIs(HEADSET, "back to automatic")
+})
+step("playing sound follows, also after Omarchy's command moved it", async () => {
+  const player = spawn("pw-cat", ["-p", "--raw", "-"], { stdio: ["pipe", "ignore", "ignore"] })
+  player.stdin.on("error", () => {})
+  const feed = setInterval(() => player.stdin.write(Buffer.alloc(38400)), 100)
+  const playsOn = name => {
+    const index = JSON.parse(sh("pactl", "-f", "json", "list", "sinks")).find(s => s.name === name).index
+    return JSON.parse(sh("pactl", "-f", "json", "list", "sink-inputs")).some(i => i.sink === index)
+  }
+  try {
+    await until(() => playsOn(HEADSET), "plays on the headset")
+    const id = JSON.parse(sh("pactl", "-f", "json", "list", "sinks")).find(s => s.name === SPEAKERS).index
+    sh("omarchy-audio-output-set-default", String(id), SPEAKERS)
+    await until(() => playsOn(SPEAKERS), "moved by Omarchy")
+    call("output", "automatic")
+    await until(() => playsOn(HEADSET), "follows back to the headset")
+    remove(HEADSET); await until(() => playsOn(SPEAKERS), "follows to the speakers")
+    add(HEADSET); await until(() => playsOn(HEADSET), "follows to the headset")
+  } finally { clearInterval(feed); player.kill() }
+})
+step("excluded devices are only used by hand", async () => {
+  call("output", "setNever", HEADSET, true); await sinkIs(SPEAKERS, "excluded")
+  call("output", "choose", HEADSET); await sinkIs(HEADSET, "chosen by hand")
+  call("output", "setNever", HEADSET, false)
+  await until(() => !state().output.overridden, "the best device again")
+})
+step("the microphone is ranked on its own", async () => {
+  await until(() => source() === DESKMIC, "desk mic")
+  add(BT, { description: "Café <img src=x> Buds", props: "device.api=bluez5" })
+  add(HEADMIC, { source: true, props: "node.virtual=false" })
+  await until(() => ids("output").includes("bluetooth:00_00_5E_00_53_01") && ids("input").length === 2, "headset listed")
+  call("output", "move", "bluetooth:00_00_5E_00_53_01", 0)
+  await sinkIs(BT, "Bluetooth takes the sound")
+  await stays(source, DESKMIC, "and leaves the microphone")
+  assert.ok(!ids("input").some(id => id.includes("monitor")))
+  assert.equal(state().output.rows[0].name, "Café <img src=x> Buds")
+})
+step("a Bluetooth profile change keeps a manual choice", async () => {
+  call("output", "move", "bluetooth:00_00_5E_00_53_01", 3)
+  await sinkIs(HEADSET, "ranked lower")
+  call("output", "choose", "bluetooth:00_00_5E_00_53_01"); await sinkIs(BT, "chosen")
+  remove(BT); await sleep(400)
+  const other = BT.replace(/1$/, "2")
+  add(other, { props: "device.api=bluez5" })
+  await sinkIs(other, "same headset under its other name")
+  assert.equal(ids("output").filter(id => id.startsWith("bluetooth")).length, 1)
+  remove(other); await sinkIs(HEADSET, "gone")
+})
+step("paused: hands off, resume applies the ranking", async () => {
+  call("service", "setPaused", true)
+  remove(HEADSET); await until(() => sink() !== HEADSET, "unplugged")
+  add(HEADSET); sh("pactl", "set-default-sink", MONITOR)
+  await stays(sink, MONITOR, "paused")
+  call("service", "setPaused", false)
+  await sinkIs(HEADSET, "resumed")
+})
+step("headphones in a jack count as a device of their own", async () => {
+  card("speaker"); remove(MONITOR); add(MONITOR)
+  const speaker = SPEAKERS + "#speaker", phones = SPEAKERS + "#headphones"
+  await until(() => ids("output").includes(phones) && state().listens, "jack listed and listened to")
+  call("output", "forget", SPEAKERS)
+  call("output", "move", MONITOR, 0); call("output", "move", phones, 0)
+  await sinkIs(MONITOR, "nothing in the jack")
+  await sleep(300) // the listener starts
+  card("headphones"); fs.appendFileSync(path.join(root, "events"), "Event 'change' on card #49\n")
+  await sinkIs(SPEAKERS, "headphones plugged in")
+  assert.equal(state().output.rows[0].inUse, true)
+  card("speaker"); fs.appendFileSync(path.join(root, "events"), "Event 'change' on card #49\n")
+  await sinkIs(MONITOR, "headphones unplugged")
+  fs.rmSync(path.join(root, "ports.json")); remove("unrelated")
+  await until(() => !state().listens, "stops listening without a jack")
+})
+step("the list survives a restart of the shell", async () => {
+  call("output", "rename", HEADSET, "My  headset"); call("output", "move", HEADSET, 0); await sinkIs(HEADSET, "first")
+  call("output", "choose", MONITOR); await sinkIs(MONITOR, "chosen")
+  const before = ids("output")
+  await stop(); await start()
+  await until(() => state().output.rows.some(r => r.inUse), "loaded")
+  assert.deepEqual(ids("output"), before)
+  assert.equal(state().output.rows[0].name, "My headset")
+  await stays(sink, MONITOR, "the manual choice too")
+  assert.equal(state().output.overridden, true)
+})
+step("the audio server restarts", async () => {
+  const before = ids("output")
+  process.kill(Number(process.env.PRIVATE_AUDIO_PID), "SIGUSR1")
+  await until(() => state().available === false || state().output.rows.every(r => !r.connected), "server gone")
+  await until(() => { try { return sh("pactl", "info") } catch { return false } }, "server back", 8000)
+  add(SPEAKERS); await sleep(200); add(HEADSET); await sleep(200); add(MONITOR); add(DESKMIC, { source: true })
+  await sinkIs(MONITOR, "the manual choice survived")
+  assert.deepEqual(ids("output"), before)
+  call("output", "automatic"); await sinkIs(HEADSET, "automatic again")
+  remove(HEADSET); await until(() => sink() !== HEADSET, "unplugged"); add(HEADSET); await sinkIs(HEADSET, "still works")
+})
+step("nothing runs and nothing is written while idle", async () => {
+  await sleep(500)
+  const stat = () => fs.readFileSync(`/proc/${shell.pid}/stat`, "utf8").split(" ")
+  const before = stat(), mtime = fs.statSync(stateFile).mtimeMs
+  await sleep(3000)
+  const after = stat(), ticks = (+after[13] + +after[14]) - (+before[13] + +before[14])
+  const children = fs.readFileSync(`/proc/${shell.pid}/task/${shell.pid}/children`, "utf8").trim()
+  console.log(`    idle for 3 s: ${ticks * 10} ms of CPU, child processes: ${children || "none"}`)
+  assert.equal(children, "")
+  assert.ok(ticks <= 3)
+  assert.equal(fs.statSync(stateFile).mtimeMs, mtime)
+})
+step("a damaged file is kept aside and replaced", async () => {
+  await stop()
+  fs.writeFileSync(stateFile, '{"version":1,"output":')
+  await start()
+  await until(() => ids("output").length === 3, "devices listed afresh")
+  await until(() => fs.readFileSync(stateFile, "utf8").includes(HEADSET), "saved again")
+  assert.equal(fs.readFileSync(stateFile + ".broken", "utf8"), '{"version":1,"output":')
+  assert.equal(fs.statSync(stateFile).mode & 0o777, 0o600)
+  await stop()
+  fs.writeFileSync(stateFile, "x".repeat(20_000_000)); await start()
+  await until(() => fs.statSync(stateFile).size < 10_000, "a huge file too")
+  await stop()
+  fs.writeFileSync(stateFile, ""); await start()
+  await until(() => fs.statSync(stateFile).size > 100, "and an empty one")
+})
+step("an unreadable file is left alone", async () => {
+  await stop()
+  fs.chmodSync(stateFile, 0o000)
+  await start(); await until(() => ids("output").length === 3, "still works")
+  call("output", "move", MONITOR, 0); await sinkIs(MONITOR, "still switches")
+  assert.equal(fs.statSync(stateFile).mode & 0o777, 0)
+})
+step("nothing was logged by the plugin that shouldn't be", async () => {
+  const lines = log.split("\n").filter(l => /WARN|ERROR/.test(l) && l.includes(plugin) && !/damaged|could not read/.test(l))
+  assert.deepEqual(lines, [])
+})
+
+;(async () => {
+  for (const dir of ["bin", "shell"]) fs.mkdirSync(path.join(root, dir))
+  fs.copyFileSync(path.join(__dirname, "fake-pactl.sh"), path.join(root, "bin/pactl")); fs.chmodSync(path.join(root, "bin/pactl"), 0o755)
+  const omarchy = path.join(process.env.OMARCHY_PATH, "shell")
+  for (const item of fs.readdirSync(omarchy)) if (item !== "shell.qml") fs.symlinkSync(path.join(omarchy, item), path.join(config, item))
+  fs.copyFileSync(path.join(__dirname, "harness/service.qml"), path.join(config, "shell.qml"))
+  let failed = 0
+  for (const [name, run] of steps) {
+    const t = Date.now()
+    try { await run(); console.log(`  ok    ${name} (${Date.now() - t} ms)`) }
+    catch (e) { failed++; console.log(`  FAIL  ${name}\n${e.stack}`); break }
+  }
+  if (shell && shell.exitCode === null) await stop()
+  process.exit(failed ? 1 : 0)
+})()
