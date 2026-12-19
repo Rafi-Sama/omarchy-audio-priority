@@ -2,7 +2,7 @@
 
 An [Omarchy](https://omarchy.org) shell plugin that always uses your best connected audio device. Rank your outputs and microphones once; when something is plugged in or unplugged, sound moves to the best one that is there.
 
-![The panel in a dark and a light theme, with a device picked by hand on the right](preview.png)
+![Left-click opens the priority ranking panel; right-click opens the multi-output popup](preview.png)
 
 - **Two rankings**, one for outputs and one for microphones, so headphones can win as an output without taking over from a better microphone.
 - **Your own choice wins**, whether you make it here, in Omarchy's audio panel or anywhere else.
@@ -20,7 +20,7 @@ Your current devices are ranked first, so nothing changes until you reorder the 
 
 ## Use
 
-Click the bar icon, which shows the kind of output in use. Right-click it to pause or resume.
+Click the bar icon, which shows the kind of output in use. Right-click it to open Multi-Output and play through two or more outputs at once.
 
 | To | Mouse | Keyboard |
 |---|---|---|
@@ -30,7 +30,8 @@ Click the bar icon, which shows the kind of output in use. Right-click it to pau
 | Rename a device | Pencil | `R` |
 | Never use it automatically | Crossed circle | `N` |
 | Forget a device that is gone | Cross | `X` or `Delete` |
-| Pause automatic switching | The switch, or right-click the bar icon | `↑` to the switch, `Enter` |
+| Pause automatic switching | The switch | `↑` to the switch, `Enter` |
+| Combine outputs (multi-output) | Right-click the bar icon | — |
 
 To open the panel from a key binding, use this command:
 
@@ -49,7 +50,12 @@ omarchy shell io.github.rafi-sama.audio-priority toggle
 
 ## Requirements
 
-Omarchy 4.6 with the PipeWire setup it ships. Nothing else is needed, and the plugin never uses the network.
+- Omarchy 4.6 with the PipeWire setup it ships
+- `pactl` (from `libpulse`) and `pipewire-pulse` (including `module-combine-sink` for multi-output)
+- `timeout`, `install`, and `cp` (from `coreutils`)
+- `omarchy-audio-tuning` (included with Omarchy; used only when speaker tuning is active)
+
+The plugin never uses the network. Running `tests/run.sh` additionally requires Node.js.
 
 ## Limitations
 
@@ -75,7 +81,7 @@ Omarchy 4.6 with the PipeWire setup it ships. Nothing else is needed, and the pl
 
 ```bash
 omarchy plugin remove io.github.rafi-sama.audio-priority
-rm ~/.local/state/omarchy/audio-priority.json*
+rm -f "${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/audio-priority.json"*
 ```
 
 The first command is enough to make it stop: audio goes on as the system decides. The second deletes the rankings. They hold device names and, for Bluetooth, addresses; only you can read the file and it never leaves your computer.
@@ -86,7 +92,8 @@ The first command is enough to make it stop: audio goes on as the system decides
 |---|---|
 | `Priority.js` | Every decision, as pure functions: ranking, manual choices, reading devices, the saved file |
 | `Service.qml` | Listens to PipeWire, asks `Priority.js`, sets the default, saves |
-| `BarWidget.qml` | The bar icon and its popup |
+| `BarWidget.qml` | The bar icon, panel toggle and multi-output popup |
+| `MultiOutputPopup.qml` | Right-click popup for combining outputs |
 | `PanelView.qml`, `DeviceList.qml`, `DeviceRow.qml` | The panel |
 
 ```bash
