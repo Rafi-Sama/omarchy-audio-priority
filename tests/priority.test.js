@@ -358,6 +358,15 @@ test("state survives a round trip", () => {
   m.list = { ...P.edit(m.list, "A", { alias: "Desk" }), gone: {} }
   const state = { paused: true, output: m.list, input: P.emptyList() }
   assert.deepEqual(P.parseState(P.serialize(state)), state)
+
+  const multiState = { paused: false, output: m.list, input: P.emptyList(), multiOutput: ["A", "B"] }
+  assert.deepEqual(P.parseState(P.serialize(multiState)), multiState)
+
+  const cleaned = P.parseState(JSON.stringify({
+    version: 1, output: {}, input: {},
+    multiOutput: ["A", 123, "", "A", "B"]
+  }))
+  assert.deepEqual(cleaned.multiOutput, ["A", "B"])
 })
 
 test("damaged state is refused, odd parts of good state are dropped", () => {
