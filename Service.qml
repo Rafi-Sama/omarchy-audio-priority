@@ -41,10 +41,22 @@ Scope {
   readonly property string desiredSlavesKey: multiOutputActive ? multiOutputSlaves.slice().sort().join(",") : ""
   property string combinedModuleId: ""
   property string combinedSlavesKey: ""
-  property string pendingCombineToken: ""
+  property var pendingCombineTokens: []
   property int combineLoadSeq: 0
   property bool combinePending: false
   property bool destroying: false
+
+  function addPendingCombineToken(token) {
+    if (!token) return
+    const next = pendingCombineTokens.filter(function(t) { return t !== token })
+    next.push(token)
+    pendingCombineTokens = next
+  }
+
+  function removePendingCombineToken(token) {
+    const next = pendingCombineTokens.filter(function(t) { return t !== token })
+    if (next.length !== pendingCombineTokens.length) pendingCombineTokens = next
+  }
 
   onDesiredSlavesKeyChanged: syncCombine()
 
@@ -61,9 +73,10 @@ Scope {
     for (let i = 0; i < ids.length; i++) {
       if (ids[i] && next.indexOf(ids[i]) < 0) next.push(ids[i])
     }
+    const prevKey = desiredSlavesKey
     multiOutputIds = next
     save()
-    syncCombine()
+    if (desiredSlavesKey === prevKey) syncCombine()
   }
 
   function selectAllBluetoothMultiOutput() {
@@ -108,7 +121,8 @@ Scope {
     if (desiredSlavesKey !== "") {
       const token = Date.now().toString(36) + "-" + (++combineLoadSeq).toString(36) + "-" + Math.random().toString(36).slice(2, 10)
       combineLoader.targetKey = desiredSlavesKey
-      pendingCombineToken = token
+      combineLoader.targetToken = token
+      addPendingCombineToken(token)
       combineLoader.exec([
         "timeout", "5", "pactl", "load-module", "module-combine-sink",
         "sink_name=" + combinedSinkName,
@@ -144,12 +158,15 @@ Scope {
   Process {
     id: combineLoader
     property string targetKey: ""
+    property string targetToken: ""
     stdout: StdioCollector { id: loadedModuleId }
     onExited: function(code) {
       var id = loadedModuleId.text.trim()
+      var token = targetToken
       var ok = code === 0 && /^\d+$/.test(id)
-      service.pendingCombineToken = ""
+      targetToken = ""
       if (ok) {
+        service.removePendingCombineToken(token)
         if (service.destroying) {
           Quickshell.execDetached(["timeout", "2", "pactl", "unload-module", id])
           return
@@ -322,6 +339,7 @@ Scope {
       if (!Pipewire.ready) {
         service.combinedModuleId = ""
         service.combinedSlavesKey = ""
+        service.pendingCombineTokens = []
         service.combinePending = false
       }
       settle.start()
@@ -485,31 +503,40 @@ Scope {
 
   Component.onDestruction: {
     destroying = true
-    var id = /^\d+$/.test(combinedModuleId) ? combinedModuleId : ""
-    if (pendingCombineToken !== "") {
+    const id = /^\d+$/.test(combinedModuleId) ? combinedModuleId : ""
+    const tokens = pendingCombineTokens.filter(function(t) { return /^[0-9a-zA-Z-]+$/.test(t) })
+    if (tokens.length > 0) {
       Quickshell.execDetached([
         "bash", "-c",
-        "export LC_ALL=C; set -f; id=\"$1\"; token=\"$2\"; " +
+        "export LC_ALL=C; set -f; id=\"$1\"; shift; " +
+        "declare -A remaining=(); " +
+        "for t in \"$@\"; do [[ $t =~ ^[0-9a-zA-Z-]+$ ]] && remaining[\"audio_priority.token=$t\"]=1; done; " +
         "if [[ $id =~ ^[0-9]+$ ]]; then timeout 2 pactl unload-module \"$id\" >/dev/null 2>&1 || true; fi; " +
-        "[[ $token =~ ^[0-9a-zA-Z-]+$ ]] || exit 0; " +
-        "tok=\"audio_priority.token=$token\"; " +
+        "(( ${#remaining[@]} > 0 )) || exit 0; " +
         "for ((i = 0; i < 60; i++)); do " +
-          "out=$(timeout 2 pactl list modules short 2>/dev/null) || exit 0; " +
-          "mids=(); " +
-          "while IFS=$'\\t' read -r mid mname margs || [[ -n $mid ]]; do " +
-            "if [[ $mname == \"module-combine-sink\" && $mid =~ ^[0-9]+$ ]]; then " +
-              "for arg in $margs; do if [[ $arg == \"$tok\" ]]; then mids+=(\"$mid\"); break; fi; done; " +
-            "fi; " +
-          "done <<< \"$out\"; " +
-          "if (( ${#mids[@]} > 0 )); then " +
-            "all_ok=1; " +
-            "for mid in \"${mids[@]}\"; do timeout 2 pactl unload-module \"$mid\" >/dev/null 2>&1 || all_ok=0; done; " +
-            "(( all_ok )) && exit 0; " +
+          "if out=$(timeout 2 pactl list modules short 2>/dev/null); then " +
+            "mids=(); matched_toks=(); " +
+            "while IFS=$'\\t' read -r mid mname margs || [[ -n $mid ]]; do " +
+              "if [[ $mname == \"module-combine-sink\" && $mid =~ ^[0-9]+$ ]]; then " +
+                "for arg in $margs; do " +
+                  "if [[ -n ${remaining[$arg]+x} ]]; then mids+=(\"$mid\"); matched_toks+=(\"$arg\"); break; fi; " +
+                "done; " +
+              "fi; " +
+            "done <<< \"$out\"; " +
+            "declare -A seen_toks=() failed_toks=(); " +
+            "for idx in \"${!mids[@]}\"; do " +
+              "tok=\"${matched_toks[idx]}\"; seen_toks[\"$tok\"]=1; " +
+              "timeout 2 pactl unload-module \"${mids[idx]}\" >/dev/null 2>&1 || failed_toks[\"$tok\"]=1; " +
+            "done; " +
+            "for tok in \"${!seen_toks[@]}\"; do " +
+              "[[ -z ${failed_toks[$tok]+x} ]] && unset \"remaining[$tok]\"; " +
+            "done; " +
+            "(( ${#remaining[@]} == 0 )) && exit 0; " +
           "fi; " +
           "(( i < 59 )) && sleep 0.1; " +
         "done",
-        "_", id, pendingCombineToken
-      ])
+        "_", id
+      ].concat(tokens))
     } else if (id !== "") {
       Quickshell.execDetached(["timeout", "2", "pactl", "unload-module", id])
     }

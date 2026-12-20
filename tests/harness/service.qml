@@ -27,7 +27,7 @@ ShellRoot {
         multiOutputActive: s.multiOutputActive,
         combinedModuleId: s.combinedModuleId,
         combinedSlavesKey: s.combinedSlavesKey,
-        pendingCombineToken: s.pendingCombineToken
+        pendingCombineTokens: s.pendingCombineTokens
       })
     }
   }

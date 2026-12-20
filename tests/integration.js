@@ -301,8 +301,10 @@ step("disable while combined sink load is in flight still unloads it without clo
   const loadStarted = path.join(root, "load-started")
   const loadFinished = path.join(root, "load-finished")
   const delayLoad = path.join(root, "delay-load")
+  const failLoadAfterCreate = path.join(root, "fail-load-after-create")
+  const failListModules = path.join(root, "fail-list-modules")
   const resetMarkers = () => {
-    for (const f of [loadStarted, loadFinished, delayLoad, path.join(root, "delayed-load-id")]) {
+    for (const f of [loadStarted, loadFinished, delayLoad, failLoadAfterCreate, failListModules, path.join(root, "delayed-load-id")]) {
       if (fs.existsSync(f)) fs.unlinkSync(f)
     }
   }
@@ -311,7 +313,7 @@ step("disable while combined sink load is in flight still unloads it without clo
   resetMarkers()
   fs.writeFileSync(delayLoad, "0.4")
   call("service", "setMultiOutputIds", [SPEAKERS, MONITOR])
-  await until(() => fs.existsSync(loadStarted) && state().combinedModuleId === "" && state().pendingCombineToken !== "", "load in flight")
+  await until(() => fs.existsSync(loadStarted) && state().combinedModuleId === "" && state().pendingCombineTokens.length === 1, "load in flight")
   ipc("setActive", "false")
   await until(() => state().loaded === false, "service destroyed during load")
   await until(() => fs.existsSync(loadFinished), "server finished creating combined sink after destroy")
@@ -329,8 +331,8 @@ step("disable while combined sink load is in flight still unloads it without clo
   resetMarkers()
   fs.writeFileSync(delayLoad, "0.4")
   call("service", "setMultiOutputIds", [SPEAKERS, MONITOR])
-  await until(() => fs.existsSync(loadStarted) && state().combinedModuleId === "" && state().pendingCombineToken !== "", "T1 load in flight")
-  const t1Token = state().pendingCombineToken
+  await until(() => fs.existsSync(loadStarted) && state().combinedModuleId === "" && state().pendingCombineTokens.length === 1, "T1 load in flight")
+  const t1Token = state().pendingCombineTokens[0]
   ipc("setActive", "false")
   await until(() => state().loaded === false, "service destroyed during T1 load")
   ipc("setActive", "true")
@@ -351,6 +353,46 @@ step("disable while combined sink load is in flight still unloads it without clo
 
   call("service", "clearMultiOutput")
   await until(() => !state().multiOutputActive && state().combinedModuleId === "" && combineModules().length === 0 && !hasCombined(), "T2 cleared cleanly")
+
+  // Case 3: failed load after server created module keeps token, and detached cleanup retries past transient list failures.
+  resetMarkers()
+  fs.writeFileSync(failLoadAfterCreate, "1")
+  call("service", "setMultiOutputIds", [SPEAKERS, MONITOR])
+  await until(() => fs.existsSync(loadFinished) && state().combinedModuleId === "" && state().pendingCombineTokens.length === 1, "failed load retained token")
+  assert.equal(combineModules().length, 1, "module exists after failed load")
+  fs.writeFileSync(failListModules, "2")
+  ipc("setActive", "false")
+  await until(() => state().loaded === false, "service destroyed after failed load")
+  await until(() => !fs.existsSync(failListModules), "cleanup retried past transient list failures")
+  await until(() => combineModules().length === 0 && !hasCombined(), "module from failed load unloaded despite transient list failures")
+  await until(() => sink() !== "audio_priority_combined", "audio not routed to combined sink after Case 3")
+
+  // Re-enable cleanly and clear saved multi-output before Case 4.
+  ipc("setActive", "true")
+  await until(() => state().loaded === true && state().available === true && ids("output").length === 3, "service reloaded after Case 3")
+  await until(() => state().multiOutputActive && /^\d+$/.test(state().combinedModuleId) && hasCombined(), "combined sink restored after Case 3")
+  call("service", "clearMultiOutput")
+  await until(() => !state().multiOutputActive && state().combinedModuleId === "" && combineModules().length === 0, "cleared before Case 4")
+
+  // Case 4: failed load T1 followed by successful load T2 still cleans up both on disable.
+  resetMarkers()
+  fs.writeFileSync(failLoadAfterCreate, "1")
+  call("service", "setMultiOutputIds", [SPEAKERS, MONITOR])
+  await until(() => fs.existsSync(loadFinished) && state().combinedModuleId === "" && state().pendingCombineTokens.length === 1, "T1 failed and retained token")
+  const retainedT1 = state().pendingCombineTokens[0]
+  call("service", "setMultiOutputIds", [SPEAKERS, HEADSET])
+  await until(() => /^\d+$/.test(state().combinedModuleId) && combineModules().length === 2, "T2 loaded while T1 remained")
+  assert.ok(state().pendingCombineTokens.includes(retainedT1), "T1 token still retained after T2 succeeded")
+  ipc("setActive", "false")
+  await until(() => state().loaded === false, "service destroyed after T1+T2")
+  await until(() => combineModules().length === 0 && !hasCombined(), "both T1 and T2 unloaded on disable")
+
+  // Re-enable cleanly and clear saved multi-output.
+  ipc("setActive", "true")
+  await until(() => state().loaded === true && state().available === true && ids("output").length === 3, "service reloaded after Case 4")
+  await until(() => state().multiOutputActive && /^\d+$/.test(state().combinedModuleId) && hasCombined(), "combined sink restored after Case 4")
+  call("service", "clearMultiOutput")
+  await until(() => !state().multiOutputActive && state().combinedModuleId === "" && combineModules().length === 0 && !hasCombined(), "cleared cleanly after Case 4")
 })
 step("broken symlink state file is refused without overwriting", async () => {
   await stop()
@@ -406,7 +448,7 @@ step("device listing enforces exact byte limit and timeout", async () => {
   await until(() => state().available === true && ids("output").length === 3, "recovered after normal listing")
 })
 step("nothing was logged by the plugin that shouldn't be", async () => {
-  const lines = log.split("\n").filter(l => /WARN|ERROR/.test(l) && l.includes(plugin) && !/damaged|could not read|failed to unload module-combine-sink|device listing exceeded/.test(l))
+  const lines = log.split("\n").filter(l => /WARN|ERROR/.test(l) && l.includes(plugin) && !/damaged|could not read|failed to (load|unload) module-combine-sink|device listing exceeded/.test(l))
   assert.deepEqual(lines, [])
 })
 

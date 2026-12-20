@@ -31,6 +31,21 @@ if [[ " $* " == *" list "* && -f $PRIVATE_AUDIO_ROOT/list-mode ]]; then
       exec sleep 5
       ;;
   esac
+elif [[ ${1:-} == list && ${2:-} == modules && ${3:-} == short && -f $PRIVATE_AUDIO_ROOT/fail-list-modules ]]; then
+  left=$(<"$PRIVATE_AUDIO_ROOT/fail-list-modules")
+  if (( left > 0 )); then
+    echo $((left - 1)) >"$PRIVATE_AUDIO_ROOT/fail-list-modules"
+    echo "simulated transient list modules failure ($left left)" >&2
+    exit 1
+  fi
+  rm -f "$PRIVATE_AUDIO_ROOT/fail-list-modules"
+  exec /usr/bin/pactl "$@"
+elif [[ ${1:-} == load-module && ${2:-} == module-combine-sink && -f $PRIVATE_AUDIO_ROOT/fail-load-after-create ]]; then
+  rm -f "$PRIVATE_AUDIO_ROOT/fail-load-after-create"
+  /usr/bin/pactl "$@" >"$PRIVATE_AUDIO_ROOT/delayed-load-id" 2>/dev/null
+  touch "$PRIVATE_AUDIO_ROOT/load-finished"
+  echo "simulated load failure after server created module" >&2
+  exit 1
 elif [[ ${1:-} == load-module && ${2:-} == module-combine-sink && -f $PRIVATE_AUDIO_ROOT/delay-load ]]; then
   delay=$(<"$PRIVATE_AUDIO_ROOT/delay-load")
   rm -f "$PRIVATE_AUDIO_ROOT/delay-load"
