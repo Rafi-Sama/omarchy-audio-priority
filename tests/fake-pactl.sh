@@ -31,6 +31,19 @@ if [[ " $* " == *" list "* && -f $PRIVATE_AUDIO_ROOT/list-mode ]]; then
       exec sleep 5
       ;;
   esac
+elif [[ ${1:-} == load-module && ${2:-} == module-combine-sink && -f $PRIVATE_AUDIO_ROOT/delay-load ]]; then
+  delay=$(<"$PRIVATE_AUDIO_ROOT/delay-load")
+  rm -f "$PRIVATE_AUDIO_ROOT/delay-load"
+  touch "$PRIVATE_AUDIO_ROOT/load-started"
+  setsid bash -c '
+    sleep "$1"
+    shift
+    root="$1"
+    shift
+    /usr/bin/pactl "$@" >"$root/delayed-load-id" 2>/dev/null
+    touch "$root/load-finished"
+  ' _ "$delay" "$PRIVATE_AUDIO_ROOT" "$@" </dev/null >/dev/null 2>&1 &
+  exec sleep 5
 elif [[ ${1:-} == unload-module && -f $PRIVATE_AUDIO_ROOT/fail-unload ]]; then
   echo "simulated unload failure" >&2
   exit 1

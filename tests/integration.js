@@ -293,6 +293,65 @@ step("multi-output preserves id on failed unload and unloads on disable", async 
   call("service", "clearMultiOutput")
   await until(() => !state().multiOutputActive && state().combinedModuleId === "" && !hasCombined(), "cleared cleanly after server restart")
 })
+step("disable while combined sink load is in flight still unloads it without clobbering reload", async () => {
+  const combineModules = () => sh("pactl", "list", "modules", "short")
+    .split("\n")
+    .filter(l => l.split("\t")[1] === "module-combine-sink")
+  const hasCombined = () => JSON.parse(sh("pactl", "-f", "json", "list", "sinks")).some(s => s.name === "audio_priority_combined")
+  const loadStarted = path.join(root, "load-started")
+  const loadFinished = path.join(root, "load-finished")
+  const delayLoad = path.join(root, "delay-load")
+  const resetMarkers = () => {
+    for (const f of [loadStarted, loadFinished, delayLoad, path.join(root, "delayed-load-id")]) {
+      if (fs.existsSync(f)) fs.unlinkSync(f)
+    }
+  }
+
+  // Case 1: disable while load is in flight and completes after loader destruction.
+  resetMarkers()
+  fs.writeFileSync(delayLoad, "0.4")
+  call("service", "setMultiOutputIds", [SPEAKERS, MONITOR])
+  await until(() => fs.existsSync(loadStarted) && state().combinedModuleId === "" && state().pendingCombineToken !== "", "load in flight")
+  ipc("setActive", "false")
+  await until(() => state().loaded === false, "service destroyed during load")
+  await until(() => fs.existsSync(loadFinished), "server finished creating combined sink after destroy")
+  await until(() => combineModules().length === 0 && !hasCombined(), "late combined sink unloaded by teardown")
+  await until(() => sink() !== "audio_priority_combined", "audio not routed to combined sink")
+
+  // Re-enable cleanly and clear saved multi-output before Case 2.
+  ipc("setActive", "true")
+  await until(() => state().loaded === true && state().available === true && ids("output").length === 3, "service reloaded after Case 1")
+  await until(() => state().multiOutputActive && /^\d+$/.test(state().combinedModuleId) && hasCombined(), "combined sink restored after Case 1")
+  call("service", "clearMultiOutput")
+  await until(() => !state().multiOutputActive && state().combinedModuleId === "" && combineModules().length === 0, "cleared before Case 2")
+
+  // Case 2: quick disable + re-enable while T1 load is in flight must unload T1 and keep T2.
+  resetMarkers()
+  fs.writeFileSync(delayLoad, "0.4")
+  call("service", "setMultiOutputIds", [SPEAKERS, MONITOR])
+  await until(() => fs.existsSync(loadStarted) && state().combinedModuleId === "" && state().pendingCombineToken !== "", "T1 load in flight")
+  const t1Token = state().pendingCombineToken
+  ipc("setActive", "false")
+  await until(() => state().loaded === false, "service destroyed during T1 load")
+  ipc("setActive", "true")
+  await until(() => state().loaded === true && state().available === true && ids("output").length === 3, "service re-enabled before T1 finished")
+  await until(() => state().multiOutputActive && /^\d+$/.test(state().combinedModuleId) && hasCombined(), "T2 loaded")
+  const t2Id = state().combinedModuleId
+  const t2Line = combineModules().find(l => l.split("\t")[0] === t2Id)
+  assert.ok(t2Line && !t2Line.includes(`audio_priority.token=${t1Token}`), "T2 has its own token")
+  await until(() => fs.existsSync(loadFinished), "server finished creating T1 after T2 loaded")
+  await until(() => {
+    const mods = combineModules()
+    return mods.length === 1 && mods[0].split("\t")[0] === t2Id
+  }, "T1 unloaded while T2 stayed active")
+  await sleep(300)
+  assert.equal(combineModules().length, 1, "T2 still active after T1 cleanup")
+  assert.equal(combineModules()[0].split("\t")[0], t2Id, "remaining module is T2")
+  assert.ok(hasCombined(), "combined sink still present for T2")
+
+  call("service", "clearMultiOutput")
+  await until(() => !state().multiOutputActive && state().combinedModuleId === "" && combineModules().length === 0 && !hasCombined(), "T2 cleared cleanly")
+})
 step("broken symlink state file is refused without overwriting", async () => {
   await stop()
   const savedState = fs.readFileSync(stateFile)

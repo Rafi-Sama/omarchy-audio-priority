@@ -26,7 +26,8 @@ ShellRoot {
         listens: s.listens,
         multiOutputActive: s.multiOutputActive,
         combinedModuleId: s.combinedModuleId,
-        combinedSlavesKey: s.combinedSlavesKey
+        combinedSlavesKey: s.combinedSlavesKey,
+        pendingCombineToken: s.pendingCombineToken
       })
     }
   }
