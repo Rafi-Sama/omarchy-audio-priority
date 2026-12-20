@@ -52,7 +52,7 @@ omarchy shell io.github.rafi-sama.audio-priority toggle
 
 - Omarchy 4.6 with the PipeWire setup it ships
 - `pactl` (from `libpulse`) and `pipewire-pulse` (including `module-combine-sink` for multi-output)
-- `timeout`, `install`, and `cp` (from `coreutils`)
+- `bash` and `timeout`, `head`, `stat`, `install`, `cp` (from `coreutils`)
 - `omarchy-audio-tuning` (included with Omarchy; used only when speaker tuning is active)
 
 The plugin never uses the network. Running `tests/run.sh` additionally requires Node.js.

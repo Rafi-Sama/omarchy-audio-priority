@@ -250,9 +250,104 @@ step("an unreadable file is left alone", async () => {
   await start(); await until(() => ids("output").length === 3, "still works")
   call("output", "move", MONITOR, 0); await sinkIs(MONITOR, "still switches")
   assert.equal(fs.statSync(stateFile).mode & 0o777, 0)
+  await stop()
+  fs.chmodSync(stateFile, 0o600)
+  await start(); await until(() => ids("output").length === 3 && state().available === true, "normal file restored")
+})
+step("multi-output preserves id on failed unload and unloads on disable", async () => {
+  const hasCombined = () => JSON.parse(sh("pactl", "-f", "json", "list", "sinks")).some(s => s.name === "audio_priority_combined")
+  call("service", "setMultiOutputIds", [SPEAKERS, MONITOR])
+  await until(() => state().multiOutputActive && /^\d+$/.test(state().combinedModuleId) && hasCombined(), "combined sink loaded")
+  const loadedId = state().combinedModuleId
+
+  // Failed unload must keep combinedModuleId and route back off the combined sink.
+  fs.writeFileSync(path.join(root, "fail-unload"), "1")
+  call("service", "clearMultiOutput")
+  await until(() => !state().multiOutputActive && sink() !== "audio_priority_combined", "routed off combined sink")
+  await sleep(300)
+  assert.equal(state().combinedModuleId, loadedId, "failed unload must preserve module id")
+  assert.ok(hasCombined(), "sink remained loaded while unload failed")
+
+  // Retrying clearMultiOutput() after the failure resolves unloads cleanly.
+  fs.unlinkSync(path.join(root, "fail-unload"))
+  call("service", "clearMultiOutput")
+  await until(() => state().combinedModuleId === "" && !hasCombined(), "retried unload succeeded")
+
+  // Disabling the plugin while multi-output is ACTIVE (no prior clear) unloads it cleanly.
+  call("service", "setMultiOutputIds", [SPEAKERS, MONITOR])
+  await until(() => state().multiOutputActive && /^\d+$/.test(state().combinedModuleId) && hasCombined(), "combined sink loaded again")
+  ipc("setActive", "false")
+  await until(() => state().loaded === false, "service destroyed")
+  await until(() => !hasCombined(), "combined sink unloaded on disable while active")
+  await until(() => sink() !== "audio_priority_combined", "audio fell back to a real sink")
+  ipc("setActive", "true")
+  await until(() => state().loaded === true && state().available === true && ids("output").length === 3, "service reloaded")
+
+  // With saved multiOutputIds, reloading re-creates the combined sink; server restart clears stale id.
+  await until(() => state().multiOutputActive && /^\d+$/.test(state().combinedModuleId) && hasCombined(), "combined sink restored on reload")
+  process.kill(Number(process.env.PRIVATE_AUDIO_PID), "SIGUSR1")
+  await until(() => { try { return sh("pactl", "info") } catch { return false } }, "server back", 8000)
+  await sleep(300)
+  add(SPEAKERS); await sleep(200); add(HEADSET); await sleep(200); add(MONITOR); add(DESKMIC, { source: true })
+  await until(() => state().multiOutputActive && /^\d+$/.test(state().combinedModuleId) && hasCombined(), "combined sink reloaded after server restart")
+  call("service", "clearMultiOutput")
+  await until(() => !state().multiOutputActive && state().combinedModuleId === "" && !hasCombined(), "cleared cleanly after server restart")
+})
+step("broken symlink state file is refused without overwriting", async () => {
+  await stop()
+  const savedState = fs.readFileSync(stateFile)
+  fs.unlinkSync(stateFile)
+  fs.symlinkSync(path.join(root, "does-not-exist"), stateFile)
+  await start()
+  await until(() => ids("output").length === 3, "still works with broken symlink")
+  assert.ok(fs.lstatSync(stateFile).isSymbolicLink(), "broken symlink left untouched")
+  await stop()
+  fs.unlinkSync(stateFile)
+  fs.writeFileSync(stateFile, savedState, { mode: 0o600 })
+  await start()
+  await until(() => ids("output").length === 3 && state().available === true, "normal state restored")
+})
+step("device listing enforces exact byte limit and timeout", async () => {
+  const modeFile = path.join(root, "list-mode")
+  const setMode = m => fs.writeFileSync(modeFile, m)
+
+  // Exact MAX_LISTING_BYTES valid JSON is accepted.
+  setMode("exact")
+  call("output", "relist")
+  await sleep(350)
+  assert.equal(state().available, true, "exact 1 MiB listing accepted")
+  assert.equal(ids("output").length, 3)
+
+  // 1 byte over MAX_LISTING_BYTES (valid JSON + trailing space) is rejected.
+  setMode("over1")
+  call("output", "relist")
+  await until(() => state().available === false, "1-byte-over listing rejected")
+  await until(() => log.includes("device listing exceeded"), "over1 warning logged")
+
+  // 50 MiB single-line stream is rejected cleanly without blowing up memory.
+  setMode("huge")
+  call("output", "relist")
+  await sleep(350)
+  assert.equal(state().available, false, "50 MiB listing rejected")
+
+  // Multi-byte UTF-8 > 1 MiB bytes is rejected even though UTF-16 length <= 1 MiB.
+  setMode("utf8-over")
+  call("output", "relist")
+  await sleep(350)
+  assert.equal(state().available, false, "utf8-over listing rejected")
+
+  // A hung pactl hits timeout 2 and marks unavailable cleanly.
+  setMode("hang")
+  call("output", "relist")
+  await sleep(2500)
+  assert.equal(state().available, false, "hung listing timed out")
+
+  // Recovery once pactl returns normal output.
+  fs.unlinkSync(modeFile)
+  await until(() => state().available === true && ids("output").length === 3, "recovered after normal listing")
 })
 step("nothing was logged by the plugin that shouldn't be", async () => {
-  const lines = log.split("\n").filter(l => /WARN|ERROR/.test(l) && l.includes(plugin) && !/damaged|could not read/.test(l))
+  const lines = log.split("\n").filter(l => /WARN|ERROR/.test(l) && l.includes(plugin) && !/damaged|could not read|failed to unload module-combine-sink|device listing exceeded/.test(l))
   assert.deepEqual(lines, [])
 })
 

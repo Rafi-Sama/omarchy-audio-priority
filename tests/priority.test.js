@@ -341,8 +341,66 @@ test("a Bluetooth profile change keeps the identity", () => {
 })
 
 test("unreadable listings give null, odd entries are skipped", () => {
-  for (const bad of ["", "{", "{}", "null", "Connection failure"]) assert.equal(P.parseDevices(bad, true), null)
+  for (const bad of ["", "{", "{}", "null", "Connection failure", " ".repeat(P.MAX_LISTING_BYTES + 1)]) assert.equal(P.parseDevices(bad, true), null)
+  assert.equal(P.parseDevices(null, true), null)
   assert.deepEqual(P.parseDevices('[null, 3, {}, {"name": 4}]', true), [])
+  assert.deepEqual(P.parseDevices('[{"name":"s1","properties":null,"ports":[null, 3]}]', true).map(d => d.id), ["s1"])
+})
+
+test("listing parsing enforces byte, node, device, and port limits", () => {
+  const manyNodes = Array.from({ length: P.MAX_LISTING_NODES + 50 }, (_, i) => ({
+    name: `node_${i}`, description: `Node ${i}`, ports: [], properties: { "device.api": "alsa" }
+  }))
+  const parsedNodes = P.parseDevices(JSON.stringify(manyNodes), true)
+  assert.equal(parsedNodes.length, P.MAX_DEVICES)
+
+  const paddedNodes = [
+    ...Array.from({ length: P.MAX_LISTING_NODES }, (_, i) => ({
+      name: `sink_${i}`, monitor_source: `sink_${i}`, ports: [], properties: { "device.api": "alsa" }
+    })),
+    { name: "after_limit", ports: [], properties: { "device.api": "alsa" } }
+  ]
+  assert.deepEqual(P.parseDevices(JSON.stringify(paddedNodes), false), [])
+
+  const manyPorts = Array.from({ length: P.MAX_NODE_PORTS + 20 }, (_, i) => ({
+    name: `port_${i}`, description: `Port ${i}`, availability: i === 0 ? "available" : "not available"
+  }))
+  const parsedPorts = P.parseDevices(JSON.stringify([{
+    name: "card", description: "Card", active_port: "port_0", ports: manyPorts, properties: { "device.api": "alsa", "device.bus": "pci" }
+  }]), true)
+  assert.equal(parsedPorts.length, P.MAX_NODE_PORTS)
+
+  // Empty or overly long node/port names are rejected cleanly.
+  assert.deepEqual(P.parseDevices(JSON.stringify([
+    { name: "", ports: [], properties: {} },
+    { name: "x".repeat(513), ports: [], properties: {} },
+  ]), true), [])
+  const badPorts = P.parseDevices(JSON.stringify([{
+    name: "card2", description: "Card 2",
+    ports: [
+      { name: "", availability: "available" },
+      { name: "y".repeat(513), availability: "available" },
+      { name: 123, availability: "available" },
+      { name: "ok_1", description: "OK 1", availability: "available" },
+      { name: "ok_2", description: "OK 2", availability: "not available" }
+    ],
+    active_port: "ok_1",
+    properties: { "device.api": "alsa", "device.bus": "pci" }
+  }]), true)
+  assert.deepEqual(badPorts.map(d => d.id), ["card2#ok_1", "card2#ok_2"])
+
+  // Exact MAX_LISTING_BYTES valid JSON is accepted; MAX_LISTING_BYTES + 1 is rejected.
+  const exact = "[]" + " ".repeat(P.MAX_LISTING_BYTES - 2)
+  assert.deepEqual(P.parseDevices(exact, true), [])
+  assert.equal(P.parseDevices(exact + " ", true), null)
+
+  // Thousands of tiny empty nodes / ports under MAX_LISTING_BYTES remain fast and bounded.
+  const tinyNodes = JSON.stringify(Array.from({ length: 10000 }, () => ({})))
+  assert.ok(tinyNodes.length < P.MAX_LISTING_BYTES)
+  assert.deepEqual(P.parseDevices(tinyNodes, true), [])
+  const tinyPorts = JSON.stringify([{ name: "p", ports: Array.from({ length: 10000 }, () => ({})), properties: { "device.api": "alsa" } }])
+  assert.ok(tinyPorts.length < P.MAX_LISTING_BYTES)
+  assert.deepEqual(P.parseDevices(tinyPorts, true).map(d => d.id), ["p"])
 })
 
 test("device names are cleaned and bounded", () => {

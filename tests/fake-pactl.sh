@@ -1,7 +1,40 @@
 #!/bin/bash
 # pactl, with sound card ports added from $PRIVATE_AUDIO_ROOT/ports.json: the
 # private server has no sound card, so this is how the tests plug in a jack.
-if [[ " $* " == *" list "* && -f $PRIVATE_AUDIO_ROOT/ports.json ]]; then
+if [[ " $* " == *" list "* && -f $PRIVATE_AUDIO_ROOT/list-mode ]]; then
+  mode=$(<"$PRIVATE_AUDIO_ROOT/list-mode")
+  case "$mode" in
+    huge)
+      head -c 52428800 /dev/zero | tr '\0' 'x'
+      exit 0
+      ;;
+    over1)
+      printf '[]'
+      head -c 1048575 /dev/zero | tr '\0' ' '
+      exit 0
+      ;;
+    exact)
+      body=$(/usr/bin/pactl "$@") || exit $?
+      pad=$((1048576 - ${#body}))
+      printf '%s' "$body"
+      if (( pad > 0 )); then head -c "$pad" /dev/zero | tr '\0' ' '; fi
+      exit 0
+      ;;
+    utf8-over)
+      # Multi-byte UTF-8: 1048574 ASCII spaces + 1x 2-byte char 'é' + '[]' = 1048578 bytes (> 1 MiB, < 1 MiB chars).
+      printf '[]'
+      head -c 1048572 /dev/zero | tr '\0' ' '
+      printf '\303\251\303\251'
+      exit 0
+      ;;
+    hang)
+      exec sleep 5
+      ;;
+  esac
+elif [[ ${1:-} == unload-module && -f $PRIVATE_AUDIO_ROOT/fail-unload ]]; then
+  echo "simulated unload failure" >&2
+  exit 1
+elif [[ " $* " == *" list "* && -f $PRIVATE_AUDIO_ROOT/ports.json ]]; then
   /usr/bin/pactl "$@" | jq -c --slurpfile ports "$PRIVATE_AUDIO_ROOT/ports.json" 'map(. * ($ports[0][.name] // {}))'
   exit "${PIPESTATUS[0]}"
 elif [[ ${1:-} == subscribe ]]; then
